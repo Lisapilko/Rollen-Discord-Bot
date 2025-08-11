@@ -1,19 +1,10 @@
 
 # ===============================
-#  Bot: Sanktionen + Rollen-Logik
-#  Nur Prefix-Commands (!)
-#  Features:
-#   • !sanktion -> Button -> Modal (ID/Mention, Betrag in $, Grund)
-#   • Embed in Sanktions-Channel + Buttons "Bezahlt" / "Stornieren"
-#   • 3-Tage-Frist: unbezahlt => Kündigung dazu, Mitarbeiter weg
-#   • Fallback-Commands: !sanktion-liste / !sanktion-bezahlt / !sanktion-storno
-#   • !restage (Backfill für Auto-Entfernungen 7 Tage)
-#   • !hilfe (automatisch, inkl. Berechtigungen-Hinweis)
-#   • Persistent Buttons (überleben Neustart)
-#  IDs fest eingetragen (Guild, Channel, Rollen für Button-Berechtigungen)
+#  Bot: Sanktionen + Rollen-Logik (Prefix only)
+#  Für Railway + UptimeRobot optimiert (mit keep_alive Webserver)
 # ===============================
 
-# === Webserver für UptimeRobot (optional) ===
+# --- Webserver für UptimeRobot ---
 from flask import Flask
 from threading import Thread
 
@@ -24,15 +15,13 @@ def home():
     return "Ich bin wach!"
 
 def run():
-    # kleiner HTTP-Server, damit dein Hoster den Bot als "alive" erkennt
     app.run(host="0.0.0.0", port=8080)
 
 def keep_alive():
-    # als Daemon-Thread starten, damit der Bot-Prozess weiterläuft
     Thread(target=run, daemon=True).start()
 
 
-# === Discord-Bot ===
+# --- Discord Bot ---
 import discord
 from discord.ext import commands, tasks
 import asyncio
@@ -40,69 +29,58 @@ import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP  # für Beträge in $
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Optional, List, Tuple
 
-# ========== Feste Konfiguration ==========
-TOKEN = os.getenv("TOKEN")  # Bitte per Umgebungsvariable setzen
-GUILD_ID = 1383444915127849020                # deine Guild-ID (informativ, nicht erzwungen)
-SANCTIONS_CHANNEL_ID = 1403788714374598857    # fester Sanktions-Channel
+# ===== Konfiguration =====
+TOKEN = os.getenv("TOKEN")
+GUILD_ID = 1383444915127849020
+SANCTIONS_CHANNEL_ID = 1403788714374598857
 
-# Sanktions-Logik
-SANCTION_PAY_DAYS = 3  # Frist in Tagen bis zur Zahlung
+SANCTION_PAY_DAYS = 3
 MITARBEITER_ROLE_NAME = "Mitarbeiter"
 PROBEZEIT_ROLE_NAME   = "Probezeit"
 KUENDIGUNG_ROLE_NAME  = "Kündigung"
 
-# Rollen, die die Sanktions-Buttons klicken dürfen (zusätzlich Admin/Manage Messages)
 ALLOWED_SANCTION_ROLE_IDS = {
     1383482750920691753,
     1383437263702327408,
     1383437260933824646,
 }
 
-# Intents (Mitglieder & Nachrichteninhalt benötigt)
 intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
-
-# Nur Prefix-Bot
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# ========== SQLite-DB Pfad und Lock ==========
 DB_PATH = Path("botdata.sqlite3")
 _db_lock = asyncio.Lock()
 
-# ======= Hilfsfunktionen (Zeit, Geld, IDs) =======
+# ===== Utils =====
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
-def _fmt_usd(amount_cents: int) -> str:
-    """12345 -> $123.45 (mit Tausender-Trenner)"""
-    d = Decimal(amount_cents) / Decimal(100)
+def _fmt_usd(cents: int) -> str:
+    d = Decimal(cents) / Decimal(100)
     return f"${d:,.2f}"
 
 def _parse_amount_to_cents(text: str) -> int:
-    """'25.00' / '25,00' -> 2500 (Cents)"""
     s = str(text).replace(",", ".").strip()
     q = Decimal(s)
-    cents = (q * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-    return int(cents)
+    return int((q * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 def _extract_id(text: str) -> Optional[int]:
-    """Wandelt @Mention oder plain ID in int-ID um."""
     s = text.strip()
-    if s.startswith("<@") and s.endswith(">"):  # <@123> oder <@!123>
+    if s.startswith("<@") and s.endswith(">"):
         s = s[2:-1]
         if s.startswith("!"):
             s = s[1:]
     return int(s) if s.isdigit() else None
 
-# ========== DB-Initialisierung ==========
+# ===== DB Init =====
 def _init_db():
     con = sqlite3.connect(DB_PATH)
     try:
-        # Tabelle für Auto-Entfernungen von Rollen (Probezeit/Kündigung nach 7 Tagen)
         con.execute("""
             CREATE TABLE IF NOT EXISTS role_removals (
                 guild_id  INTEGER NOT NULL,
@@ -112,26 +90,25 @@ def _init_db():
                 PRIMARY KEY (guild_id, user_id, role_id)
             )
         """)
-        # Tabelle für Sanktionen
         con.execute("""
             CREATE TABLE IF NOT EXISTS sanctions (
-                message_id   INTEGER PRIMARY KEY,   -- ID der Embed-Nachricht
+                message_id   INTEGER PRIMARY KEY,
                 guild_id     INTEGER NOT NULL,
                 channel_id   INTEGER NOT NULL,
-                user_id      INTEGER NOT NULL,      -- betroffene Person
-                amount_cents INTEGER NOT NULL,      -- Betrag in Cents
+                user_id      INTEGER NOT NULL,
+                amount_cents INTEGER NOT NULL,
                 reason       TEXT NOT NULL,
-                issued_at    INTEGER NOT NULL,      -- Unix (UTC)
-                due_at       INTEGER NOT NULL,      -- Unix (UTC) = issued + 3 Tage
-                paid_at      INTEGER,               -- Unix (UTC) oder NULL
-                cancelled_at INTEGER                -- Unix (UTC) oder NULL
+                issued_at    INTEGER NOT NULL,
+                due_at       INTEGER NOT NULL,
+                paid_at      INTEGER,
+                cancelled_at INTEGER
             )
         """)
         con.commit()
     finally:
         con.close()
 
-# ======= DB-Helper: role_removals =======
+# ---- role_removals ----
 async def add_role_removal(gid: int, uid: int, rid: int, when: datetime):
     async with _db_lock:
         con = sqlite3.connect(DB_PATH)
@@ -154,7 +131,7 @@ async def fetch_due_removals(now_ts: int) -> List[Tuple[int,int,int,int]]:
         con.close()
         return rows
 
-# ======= DB-Helper: sanctions =======
+# ---- sanctions ----
 async def sanctions_add(message_id: int, guild_id: int, channel_id: int, user_id: int,
                         amount_cents: int, reason: str, issued_at: datetime, due_at: datetime):
     async with _db_lock:
@@ -243,7 +220,7 @@ async def sanctions_due_unpaid(now_ts: int):
         con.close()
         return rows
 
-# ======= Rechte-Prüfung für Buttons/Kommandos =======
+# ===== Rechte =====
 def _has_mod_rights(member: discord.Member) -> bool:
     perms = member.guild_permissions
     if perms.administrator or perms.manage_messages:
@@ -251,9 +228,8 @@ def _has_mod_rights(member: discord.Member) -> bool:
     role_ids = {r.id for r in getattr(member, "roles", [])}
     return bool(role_ids & ALLOWED_SANCTION_ROLE_IDS)
 
-# ========== Views: Buttons unter Sanktionen ==========
+# ===== Views =====
 class SanctionActionView(discord.ui.View):
-    """Buttons 'Bezahlt' / 'Stornieren'. Wird persistent registriert."""
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -269,7 +245,6 @@ class SanctionActionView(discord.ui.View):
     async def btn_paid(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not self._is_allowed(interaction.user):
             return await interaction.response.send_message("❌ Keine Berechtigung.", ephemeral=True)
-
         sanc = await sanctions_get(interaction.message.id)
         if not sanc:
             return await interaction.response.send_message("⚠️ Kein Datensatz gefunden.", ephemeral=True)
@@ -306,7 +281,6 @@ class SanctionActionView(discord.ui.View):
     async def btn_cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not self._is_allowed(interaction.user):
             return await interaction.response.send_message("❌ Keine Berechtigung.", ephemeral=True)
-
         sanc = await sanctions_get(interaction.message.id)
         if not sanc:
             return await interaction.response.send_message("⚠️ Kein Datensatz gefunden.", ephemeral=True)
@@ -339,9 +313,7 @@ class SanctionActionView(discord.ui.View):
         await interaction.message.edit(embed=new, view=self)
         await interaction.followup.send("🛑 Sanktion **storniert**.", ephemeral=True)
 
-# ========== Modal (per Button geöffnet) ==========
 class SanktionModal(discord.ui.Modal, title="Neue Sanktion"):
-    # Drei Felder im Formular
     feld_id = discord.ui.TextInput(label="Discord-ID oder @Mention", placeholder="123456789012345678 / @User", max_length=32)
     feld_betrag = discord.ui.TextInput(label="Betrag in $", placeholder="z. B. 25.00", max_length=16)
     feld_grund = discord.ui.TextInput(label="Grund", style=discord.TextStyle.paragraph, required=False, max_length=1000)
@@ -349,21 +321,16 @@ class SanktionModal(discord.ui.Modal, title="Neue Sanktion"):
     def __init__(self, guild: discord.Guild, author: discord.Member):
         super().__init__()
         self.guild = guild
-        self.author = author  # Moderator, der das Modal öffnet
+        self.author = author
 
     async def on_submit(self, interaction: discord.Interaction):
-        guild = self.guild
-
-        # Berechtigung (Admin oder Manage Messages)
         if not _has_mod_rights(self.author):
             return await interaction.response.send_message("❌ Keine Berechtigung (Nachrichten verwalten).", ephemeral=True)
 
-        # Zielkanal prüfen
         chan = interaction.client.get_channel(SANCTIONS_CHANNEL_ID)
         if chan is None:
-            return await interaction.response.send_message("❌ Sanktions-Channel nicht gefunden. Prüfe die ID.", ephemeral=True)
+            return await interaction.response.send_message("❌ Sanktions-Channel nicht gefunden.", ephemeral=True)
 
-        # Eingaben parsen
         uid = _extract_id(str(self.feld_id)) or _extract_id(getattr(self.feld_id, "value", ""))
         if uid is None:
             return await interaction.response.send_message("❌ Ungültige ID/Mention.", ephemeral=True)
@@ -375,75 +342,65 @@ class SanktionModal(discord.ui.Modal, title="Neue Sanktion"):
 
         grund = (str(self.feld_grund) or "").strip() or "Kein Grund angegeben"
 
-        # User/Member anzeigen
-        member = guild.get_member(uid)
-        user_disp = f"{member.mention} (`{uid}`)" if member else f"`{uid}`"
-
-        # Embed bauen inkl. Fälligkeit
         now = utcnow()
         due = now + timedelta(days=SANCTION_PAY_DAYS)
-        embed = discord.Embed(title="🛑 Sanktion", description=grund, color=discord.Color.red(), timestamp=now)
-        embed.add_field(name="Betroffene Person", value=user_disp, inline=False)
+
+        # >>> Ping im Haupttext ganz oben <<<
+        desc_lines = [
+            f"**Bestrafte Person:** <@{uid}>",
+            f"**Betrag:** {_fmt_usd(cents)}",
+            f"**Grund:** {grund}",
+        ]
+        embed = discord.Embed(title="🛑 Sanktion", description="\n".join(desc_lines), color=discord.Color.red(), timestamp=now)
         embed.add_field(name="Moderator", value=self.author.mention, inline=False)
-        embed.add_field(name="Betrag", value=_fmt_usd(cents), inline=True)
         try:
             pretty_due = discord.utils.format_dt(due, style="F")
         except Exception:
             pretty_due = due.isoformat()
         embed.add_field(name="Status", value=f"🕒 Offen – zu bezahlen bis {pretty_due} (UTC)", inline=False)
 
-        # Posten + DB speichern
         try:
             msg = await chan.send(embed=embed, view=SanctionActionView())
-            await sanctions_add(msg.id, guild.id, chan.id, uid, cents, grund, now, due)
+            await sanctions_add(msg.id, self.guild.id, chan.id, uid, cents, grund, now, due)
             await interaction.response.send_message("✅ Sanktion erstellt.", ephemeral=True)
         except discord.Forbidden:
             await interaction.response.send_message("❌ Mir fehlen Rechte in dem Channel.", ephemeral=True)
         except discord.HTTPException as e:
             await interaction.response.send_message(f"⚠️ Konnte nicht posten: {e}", ephemeral=True)
 
-# ========== Start-View (Prefix -> Button -> Modal) ==========
 class StartSanctionView(discord.ui.View):
-    """Diese View sendet der !sanktion-Command. Klick öffnet das Modal."""
     def __init__(self, guild: discord.Guild, author_id: int):
-        super().__init__(timeout=300)  # 5 Minuten gültig
+        super().__init__(timeout=300)
         self.guild_id = guild.id
         self.author_id = author_id
 
     @discord.ui.button(label="Formular öffnen", style=discord.ButtonStyle.primary, custom_id="open_sanction_modal")
     async def open_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Nur der Aufrufer oder berechtigte Mods dürfen das Modal öffnen
-        allowed = (
-            interaction.user.id == self.author_id or
-            _has_mod_rights(interaction.user)
-        )
+        allowed = (interaction.user.id == self.author_id) or _has_mod_rights(interaction.user)
         if not allowed:
             return await interaction.response.send_message("❌ Du darfst dieses Formular nicht öffnen.", ephemeral=True)
-
         guild = interaction.client.get_guild(self.guild_id)
         await interaction.response.send_modal(SanktionModal(guild, interaction.user))
 
-# ========== Events: on_ready + Rollen-Automatiken + Overdue-Task ==========
+# ===== Events & Tasks =====
 @bot.event
 async def on_ready():
     print(f"✅ Bot ist online als {bot.user}")
     _init_db()
-    bot.add_view(SanctionActionView())  # Buttons bleiben nach Neustart aktiv
+    bot.add_view(SanctionActionView())
     if not process_role_removals.is_running():
-        process_role_removals.start()   # Probezeit/Kündigung nach 7 Tagen entfernen
+        process_role_removals.start()
     if not process_overdue_sanctions.is_running():
-        process_overdue_sanctions.start()  # 3-Tage-Frist prüfen
+        process_overdue_sanctions.start()
 
 @tasks.loop(minutes=5)
 async def process_role_removals():
-    """Entfernt geplante Rollen (Probezeit/Kündigung) nach 7 Tagen."""
     now_ts = int(utcnow().timestamp())
     due = await fetch_due_removals(now_ts)
     for guild_id, user_id, role_id, _ in due:
         guild = bot.get_guild(guild_id)
         if not guild:
-            await delete_role_removal(guild_id, user_id, role_id)
-            continue
+            await delete_role_removal(guild_id, user_id, role_id); continue
         member = guild.get_member(user_id)
         role = guild.get_role(role_id)
         if member and role and role in member.roles:
@@ -455,27 +412,28 @@ async def process_role_removals():
 
 @tasks.loop(minutes=5)
 async def process_overdue_sanctions():
-    """Markiert überfällige Sanktionen (3 Tage) und setzt/entzieht Rollen entsprechend."""
     now_ts = int(utcnow().timestamp())
     rows = await sanctions_due_unpaid(now_ts)
     for (message_id, guild_id, channel_id, user_id, amount_cents, reason, due_at) in rows:
         guild = bot.get_guild(guild_id)
         if not guild:
             continue
-        member = guild.get_member(user_id) or (await guild.fetch_member(user_id) if guild else None)
+        member = None
+        try:
+            member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+        except Exception:
+            pass
         mitarbeiter = discord.utils.get(guild.roles, name=MITARBEITER_ROLE_NAME)
         kuendigung = discord.utils.get(guild.roles, name=KUENDIGUNG_ROLE_NAME)
 
         actions = []
         if isinstance(member, discord.Member):
-            # Kündigung addieren
             if kuendigung and kuendigung not in member.roles:
                 try:
                     await member.add_roles(kuendigung, reason="Sanktion nicht bezahlt – Frist überschritten")
                     actions.append(f"➕ '{kuendigung.name}' vergeben")
                 except discord.Forbidden:
                     actions.append("❌ Keine Berechtigung: Kündigung")
-            # Mitarbeiter entfernen
             if mitarbeiter and mitarbeiter in member.roles:
                 try:
                     await member.remove_roles(mitarbeiter, reason="Sanktion nicht bezahlt – Frist überschritten")
@@ -483,7 +441,6 @@ async def process_overdue_sanctions():
                 except discord.Forbidden:
                     actions.append("❌ Keine Berechtigung: Mitarbeiter")
 
-        # Embed-Status aktualisieren + Buttons deaktivieren
         channel = guild.get_channel(channel_id)
         if channel:
             try:
@@ -511,12 +468,11 @@ async def process_overdue_sanctions():
                     await msg.edit(embed=new, view=view)
 
                 info = "\n".join(actions) if actions else "keine Maßnahmen (Berechtigungen/Rollen fehlen)"
-                who = f"<@{user_id}>"
-                await channel.send(f"⛔ Sanktion überfällig: {who} – Betrag **{_fmt_usd(amount_cents)}**\n{info}")
+                await channel.send(f"⛔ Sanktion überfällig: <@{user_id}> – Betrag **{_fmt_usd(amount_cents)}**\n{info}")
             except Exception:
                 pass
 
-# Automatik: Probezeit-/Kündigungs-Entfernung planen bei Rollenänderungen
+# === Rollen-Automatik ===
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
     before_roles = set(before.roles)
@@ -527,7 +483,6 @@ async def on_member_update(before: discord.Member, after: discord.Member):
     probezeit_role  = discord.utils.get(guild.roles, name=PROBEZEIT_ROLE_NAME)
     kuendigung_role = discord.utils.get(guild.roles, name=KUENDIGUNG_ROLE_NAME)
 
-    # Mitarbeiter neu -> Probezeit vergeben + Entfernung planen
     if mitarbeiter_role and mitarbeiter_role not in before_roles and mitarbeiter_role in after_roles:
         if probezeit_role and probezeit_role not in after_roles:
             try:
@@ -537,23 +492,18 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         if probezeit_role:
             await add_role_removal(guild.id, after.id, probezeit_role.id, utcnow() + timedelta(days=7))
 
-    # Probezeit manuell hinzu -> Entfernung planen
     if probezeit_role and probezeit_role not in before_roles and probezeit_role in after_roles:
         await add_role_removal(guild.id, after.id, probezeit_role.id, utcnow() + timedelta(days=7))
 
-    # Kündigung hinzu -> Entfernung planen
     if kuendigung_role and kuendigung_role not in before_roles and kuendigung_role in after_roles:
         await add_role_removal(guild.id, after.id, kuendigung_role.id, utcnow() + timedelta(days=7))
 
-# ========== Commands ==========
-
+# ===== Commands =====
 @bot.command(name="sanktion", help="Erstellt eine Sanktion per Formular (ID/Mention, Betrag in $, Grund). (Berechtigung: Nachrichten verwalten / Admin / freigegebene Rollen)")
 @commands.has_permissions(manage_messages=True)
 async def sanktion_cmd(ctx: commands.Context):
-    """Prefix-Command: sendet einen Button, der das Modal öffnet."""
     if ctx.guild is None:
         return await ctx.reply("❌ Nur auf einem Server nutzbar.", mention_author=False)
-
     view = StartSanctionView(ctx.guild, ctx.author.id)
     await ctx.reply("Klicke auf **Formular öffnen**, um die Sanktion zu erstellen:", view=view, mention_author=False)
 
@@ -721,14 +671,11 @@ async def restage(ctx, tage: int = 7):
 
     for m in members:
         if probezeit_role and probezeit_role in m.roles:
-            if not await role_removal_exists(guild.id, m.id, probezeit_role.id):
-                await add_role_removal(guild.id, m.id, probezeit_role.id, remove_at)
-                planned_probezeit += 1
-
+            await add_role_removal(guild.id, m.id, probezeit_role.id, remove_at)
+            planned_probezeit += 1
         if kuendigung_role and kuendigung_role in m.roles:
-            if not await role_removal_exists(guild.id, m.id, kuendigung_role.id):
-                await add_role_removal(guild.id, m.id, kuendigung_role.id, remove_at)
-                planned_kuendigung += 1
+            await add_role_removal(guild.id, m.id, kuendigung_role.id, remove_at)
+            planned_kuendigung += 1
 
     await ctx.send(
         f"✅ Backfill abgeschlossen.\n"
@@ -746,28 +693,19 @@ async def restage_error(ctx, error):
 
 @bot.command(name="hilfe", help="Zeigt alle verfügbaren Befehle dynamisch an (inkl. Kurzbeschreibung).")
 async def hilfe_cmd(ctx: commands.Context):
-    """Erzeugt automatisch eine Liste aller registrierten Prefix-Commands inkl. Berechtigungen-Hinweis."""
     lines = []
-    # Befehle sortiert ausgeben
     for c in sorted([c for c in bot.commands if not c.hidden], key=lambda x: x.name):
         usage = f"!{c.name}"
         if c.signature:
             usage += f" {c.signature}"
         desc = c.help or (c.brief or "keine Beschreibung")
-        # grober Hinweis auf Permissions
-        perm_hint = ""
-        if getattr(c, "checks", None):
-            # crude check: wenn manage_messages / manage_guild in decorators
-            src = (c.help or "").lower()
-            if "nachrichten verwalten" in src or "manage" in src:
-                perm_hint = " — (Berechtigung erforderlich)"
-        lines.append(f"• **{usage}** — {desc}{perm_hint}")
+        lines.append(f"• **{usage}** — {desc}")
     embed = discord.Embed(title="📜 Befehlsübersicht", color=discord.Color.blurple(), timestamp=utcnow())
     embed.description = "\n".join(lines) if lines else "Keine Befehle gefunden."
     await ctx.reply(embed=embed, mention_author=False)
 
-# === Webserver aktivieren & Bot starten ===
+# --- Starten ---
 keep_alive()
 if not TOKEN:
-    print("⚠️ Umgebungsvariable TOKEN ist nicht gesetzt! Bitte setze TOKEN=dein_bot_token")
+    print("⚠️ Umgebungsvariable TOKEN ist nicht gesetzt! Bitte setze TOKEN=<dein_bot_token>")
 bot.run(TOKEN)
